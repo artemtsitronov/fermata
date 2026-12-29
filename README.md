@@ -1,3 +1,5 @@
+https://github.com/user-attachments/assets/5bc1966b-3ec1-437f-94b3-f60fb2c4c7c6
+
 # Fermata
 
 A desktop map of Turin's public transport (GTT), drawn over OpenStreetMap. Written in Rust with [egui](https://github.com/emilk/egui) and [walkers](https://github.com/podusowski/walkers).
