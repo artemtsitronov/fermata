@@ -1,3 +1,5 @@
+mod matching;
+
 use eframe::{
     App, Frame, NativeOptions,
     egui::{
@@ -7,9 +9,10 @@ use eframe::{
     run_native,
 };
 use gtfs_structures::{Gtfs, GtfsReader};
+use matching::{Point, Roads};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     error::Error,
     fs,
     path::Path,
@@ -19,15 +22,10 @@ use std::{
 use walkers::{HttpTiles, Map, MapMemory, Plugin, Projector, lon_lat, sources::OpenStreetMap};
 
 const GTFS_URL: &str = "https://www.gtt.to.it/open_data/gtt_gtfs.zip";
-const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 // how close (in meters) two lines must be to count as the same street,
 // from the most detailed level to the least
-const NODE_SPACING: f64 = 10.0;
-// lines only merge if they run within about 30 degrees of each other
-const SAME_DIRECTION: f64 = 0.86;
-const SNAP_METERS: [f64; 3] = [55.0, 70.0, 130.0];
-
 #[derive(Serialize, Deserialize)]
 struct MapData {
     routes: Vec<RouteData>,
@@ -40,7 +38,7 @@ struct RouteData {
     long_name: String,
     kind: String,
     extraurban: bool,
-    lines: Vec<Vec<(f64, f64)>>, // (lon, lat)
+    lines: Vec<Vec<Point>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,7 +50,7 @@ struct StopData {
     extraurban: bool, // served only by extraurban routes
 }
 
-fn build_map_data(gtfs: &Gtfs) -> MapData {
+fn build_map_data(gtfs: &Gtfs, dir: &Path) -> Result<MapData, Box<dyn Error>> {
     let mut shape_ids: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut stop_routes: HashMap<&str, BTreeSet<&str>> = HashMap::new();
 
@@ -94,15 +92,23 @@ fn build_map_data(gtfs: &Gtfs) -> MapData {
     let mut sorted: Vec<_> = gtfs.routes.values().collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let routes = sorted
+    let mut routes: Vec<RouteData> = sorted
         .into_iter()
         .map(|route| {
+            // many shapes are identical, so keep each one once
+            let mut seen = HashSet::new();
             let lines = shape_ids
                 .get(route.id.as_str())
                 .into_iter()
                 .flatten()
                 .filter_map(|id| gtfs.shapes.get(*id))
-                .map(|points| points.iter().map(|p| (p.longitude, p.latitude)).collect())
+                .map(|points| {
+                    points
+                        .iter()
+                        .map(|p| (p.longitude, p.latitude))
+                        .collect::<Vec<Point>>()
+                })
+                .filter(|line| seen.insert(line.iter().map(|&p| key(p)).collect::<Vec<_>>()))
                 .collect();
 
             RouteData {
@@ -114,6 +120,26 @@ fn build_map_data(gtfs: &Gtfs) -> MapData {
             }
         })
         .collect();
+
+    // snap every shape onto the streets
+    let shapes: Vec<(&[Point], bool)> = routes
+        .iter()
+        .flat_map(|r| {
+            let tram = r.kind.contains("Tram");
+            r.lines.iter().map(move |l| (l.as_slice(), tram))
+        })
+        .collect();
+    let lines: Vec<&[Point]> = shapes.iter().map(|s| s.0).collect();
+    let roads = Roads::new(&matching::load_ways(dir, &lines)?);
+
+    println!("Matching {} shapes to streets...", shapes.len());
+    let started = std::time::Instant::now();
+    let mut matched = roads.match_all(&shapes, dir).into_iter();
+    println!("Matching took {:?}", started.elapsed());
+
+    for line in routes.iter_mut().flat_map(|r| &mut r.lines) {
+        *line = matched.next().ok_or("missing match")?;
+    }
 
     let stops = gtfs
         .stops
@@ -131,7 +157,12 @@ fn build_map_data(gtfs: &Gtfs) -> MapData {
         })
         .collect();
 
-    MapData { routes, stops }
+    Ok(MapData { routes, stops })
+}
+
+/// A position rounded to about a meter, to recognise the same point twice.
+fn key((lon, lat): Point) -> (i64, i64) {
+    ((lon * 1e5).round() as i64, (lat * 1e5).round() as i64)
 }
 
 fn is_fresh(path: &Path) -> bool {
@@ -145,7 +176,7 @@ fn is_fresh(path: &Path) -> bool {
 fn load_map_data() -> Result<MapData, Box<dyn Error>> {
     let dir = dirs::cache_dir().ok_or("no cache dir")?.join("fermata");
     fs::create_dir_all(&dir)?;
-    let cache = dir.join("mapdata-v3.bin");
+    let cache = dir.join("mapdata-v6.bin");
 
     // fast path: already processed
     if is_fresh(&cache)
@@ -161,292 +192,134 @@ fn load_map_data() -> Result<MapData, Box<dyn Error>> {
     std::io::copy(&mut response.into_body().into_reader(), &mut file)?;
 
     let gtfs = GtfsReader::default().read_from_path(&zip)?;
-    let data = build_map_data(&gtfs);
+    let data = build_map_data(&gtfs, &dir)?;
     fs::write(&cache, postcard::to_stdvec(&data)?)?;
 
     Ok(data)
 }
 
-type Point = (f64, f64); // (lon, lat)
-
-/// A stretch of street used by the same set of routes.
-struct Stretch {
-    routes: Vec<usize>,
+/// A piece of a route's path, with its bounding box for quick skipping.
+struct Piece {
     points: Vec<Point>,
     min: Point,
     max: Point,
 }
 
+impl Piece {
+    fn new(points: Vec<Point>) -> Self {
+        let mut min = points[0];
+        let mut max = points[0];
+        for &(x, y) in &points {
+            min = (min.0.min(x), min.1.min(y));
+            max = (max.0.max(x), max.1.max(y));
+        }
+        Self { points, min, max }
+    }
+}
+
+/// Cuts a line into short pieces, so off screen parts cost nothing.
+fn cut(line: &[Point]) -> impl Iterator<Item = Piece> {
+    (0..line.len().saturating_sub(1))
+        .step_by(32)
+        .map(move |start| Piece::new(line[start..line.len().min(start + 33)].to_vec()))
+}
+
+/// Somewhere to put a label, and the routes passing there.
+struct Spot {
+    at: Point,
+    routes: Vec<usize>,
+}
+
+struct Network {
+    base: Vec<(Color32, Piece)>, // every street drawn once, trams last
+    spots: Vec<Spot>,
+}
+
+impl Network {
+    fn new(routes: &[RouteData], extraurban: bool) -> Self {
+        let mut order: Vec<usize> = (0..routes.len())
+            .filter(|&r| extraurban || !routes[r].extraurban)
+            .collect();
+        // trams claim their streets first, so those come out red
+        order.sort_by_key(|&r| !routes[r].kind.contains("Tram"));
+
+        let mut drawn = HashSet::new();
+        let mut base = Vec::new();
+        let mut cells: HashMap<(i64, i64), (Point, BTreeSet<usize>)> = HashMap::new();
+
+        for r in order {
+            let color = base_color(&routes[r]);
+
+            for line in &routes[r].lines {
+                // keep only the runs no other line has drawn yet
+                let mut run: Vec<Point> = Vec::new();
+                for pair in line.windows(2) {
+                    let (a, b) = (key(pair[0]), key(pair[1]));
+                    if drawn.insert((a.min(b), a.max(b))) {
+                        if run.is_empty() {
+                            run.push(pair[0]);
+                        }
+                        run.push(pair[1]);
+                    } else {
+                        base.extend(cut(&run).map(|p| (color, p)));
+                        run.clear();
+                    }
+                }
+                base.extend(cut(&run).map(|p| (color, p)));
+
+                // squares of about 200 meters, for the labels
+                for &(lon, lat) in line {
+                    let cell = ((lon * 400.0) as i64, (lat * 550.0) as i64);
+                    cells
+                        .entry(cell)
+                        .or_insert_with(|| ((lon, lat), BTreeSet::new()))
+                        .1
+                        .insert(r);
+                }
+            }
+        }
+
+        base.reverse();
+
+        let mut spots: Vec<Spot> = cells
+            .into_values()
+            .map(|(at, routes)| Spot {
+                at,
+                routes: routes.into_iter().collect(),
+            })
+            .collect();
+        // busiest places get their label first
+        spots.sort_by(|a, b| {
+            (b.routes.len(), a.at.0)
+                .partial_cmp(&(a.routes.len(), b.at.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        Self { base, spots }
+    }
+}
+
 struct Loaded {
     data: MapData,
-    // [urban only, everything], each with one network per detail level
-    networks: [[Vec<Stretch>; 3]; 2],
+    networks: [Network; 2],  // urban only, everything
+    pieces: Vec<Vec<Piece>>, // per route, for hovering and picking
 }
 
 impl Loaded {
     fn new(data: MapData) -> Self {
-        let networks = [false, true].map(|extraurban| {
-            SNAP_METERS.map(|snap| build_network(&data.routes, extraurban, snap))
-        });
+        let networks = [false, true].map(|extra| Network::new(&data.routes, extra));
+        let pieces = data
+            .routes
+            .iter()
+            .map(|r| r.lines.iter().flat_map(|l| cut(l)).collect())
+            .collect();
 
-        Self { data, networks }
-    }
-}
-
-fn to_meters((lon, lat): Point) -> Point {
-    // good enough around Turin
-    (lon * 78_630.0, lat * 111_130.0)
-}
-
-/// Merges all route lines, so that a shared street exists only once.
-fn build_network(routes: &[RouteData], extraurban: bool, snap: f64) -> Vec<Stretch> {
-    let mut nodes: Vec<Point> = Vec::new();
-    let mut headings: Vec<Point> = Vec::new(); // direction of the street at each node
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    let mut edges: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
-
-    for (route_index, route) in routes.iter().enumerate() {
-        if route.extraurban && !extraurban {
-            continue;
-        }
-
-        for line in &route.lines {
-            let mut previous: Option<usize> = None;
-            // added to the grid after the line, so a line keeps all its own
-            // points and others have a dense path to snap onto
-            let mut fresh = Vec::new();
-
-            // add points in between, so long straight parts can snap too
-            for pair in line.windows(2) {
-                let (a, b) = (to_meters(pair[0]), to_meters(pair[1]));
-                let length = (b.0 - a.0).hypot(b.1 - a.1);
-                let steps = (length / NODE_SPACING.max(snap / 6.0)).ceil().max(1.0) as usize;
-
-                if length == 0.0 {
-                    continue;
-                }
-                let heading = ((b.0 - a.0) / length, (b.1 - a.1) / length);
-
-                for step in 0..=steps {
-                    let t = step as f64 / steps as f64;
-                    let point = (
-                        pair[0].0 + (pair[1].0 - pair[0].0) * t,
-                        pair[0].1 + (pair[1].1 - pair[0].1) * t,
-                    );
-                    let (x, y) = to_meters(point);
-                    let cell = ((x / snap).floor() as i64, (y / snap).floor() as i64);
-
-                    // reuse the closest node within reach, else make one
-                    let mut best: Option<(usize, f64)> = None;
-                    for dx in -1..=1 {
-                        for dy in -1..=1 {
-                            for &n in grid.get(&(cell.0 + dx, cell.1 + dy)).into_iter().flatten() {
-                                let (nx, ny) = to_meters(nodes[n]);
-                                let d = (nx - x).hypot(ny - y);
-                                // either way along the street counts
-                                let aligned =
-                                    (headings[n].0 * heading.0 + headings[n].1 * heading.1).abs()
-                                        > SAME_DIRECTION;
-                                if aligned && d <= snap && best.is_none_or(|(_, bd)| d < bd) {
-                                    best = Some((n, d));
-                                }
-                            }
-                        }
-                    }
-
-                    let node = match best {
-                        Some((n, _)) => n,
-                        None => {
-                            nodes.push(point);
-                            headings.push(heading);
-                            fresh.push((cell, nodes.len() - 1));
-                            nodes.len() - 1
-                        }
-                    };
-
-                    if let Some(p) = previous
-                        && p != node
-                    {
-                        edges
-                            .entry((p.min(node), p.max(node)))
-                            .or_default()
-                            .insert(route_index);
-                    }
-                    previous = Some(node);
-                }
-            }
-
-            for (cell, node) in fresh {
-                grid.entry(cell).or_default().push(node);
-            }
+        Self {
+            data,
+            networks,
+            pieces,
         }
     }
-
-    remove_shortcuts(&nodes, &mut edges, snap);
-    smooth(&mut nodes, &edges);
-    join_edges(&nodes, edges)
-}
-
-/// An edge that skips over some nodes is the same street as the path through
-/// them, so move its routes there and drop it.
-fn remove_shortcuts(
-    nodes: &[Point],
-    edges: &mut BTreeMap<(usize, usize), BTreeSet<usize>>,
-    snap: f64,
-) {
-    let key = |a: usize, b: usize| (a.min(b), a.max(b));
-    // in centimeters, so distances can be ordered
-    let length = |a: usize, b: usize| {
-        let (a, b) = (to_meters(nodes[a]), to_meters(nodes[b]));
-        ((b.0 - a.0).hypot(b.1 - a.1) * 100.0) as u64
-    };
-
-    let mut neighbours = vec![BTreeSet::new(); nodes.len()];
-    for &(a, b) in edges.keys() {
-        neighbours[a].insert(b);
-        neighbours[b].insert(a);
-    }
-
-    let mut longest_first: Vec<_> = edges.keys().copied().collect();
-    longest_first.sort_by_key(|&(a, b)| std::cmp::Reverse(length(a, b)));
-
-    for (from, to) in longest_first {
-        // only allow a small detour
-        let limit = length(from, to) + (snap * 50.0) as u64;
-
-        // shortest other way from one end to the other
-        let mut queue = BTreeSet::from([(0, from)]);
-        let mut best = HashMap::from([(from, (0, from))]);
-
-        while let Some((distance, node)) = queue.pop_first() {
-            if node == to {
-                break;
-            }
-            for &next in &neighbours[node] {
-                if (node, next) == (from, to) {
-                    continue;
-                }
-                let total = distance + length(node, next);
-                if total <= limit && best.get(&next).is_none_or(|&(d, _)| total < d) {
-                    best.insert(next, (total, node));
-                    queue.insert((total, next));
-                }
-            }
-        }
-
-        if !best.contains_key(&to) {
-            continue;
-        }
-        let Some(routes) = edges.remove(&key(from, to)) else {
-            continue;
-        };
-        neighbours[from].remove(&to);
-        neighbours[to].remove(&from);
-
-        let mut node = to;
-        while node != from {
-            let before = best[&node].1;
-            edges
-                .entry(key(before, node))
-                .or_default()
-                .extend(routes.iter().copied());
-            node = before;
-        }
-    }
-}
-
-/// Pulls each node towards its neighbours, to take the wobble out of streets.
-fn smooth(nodes: &mut [Point], edges: &BTreeMap<(usize, usize), BTreeSet<usize>>) {
-    let mut neighbours = vec![Vec::new(); nodes.len()];
-    for &(a, b) in edges.keys() {
-        neighbours[a].push(b);
-        neighbours[b].push(a);
-    }
-
-    for _ in 0..3 {
-        let old = nodes.to_vec();
-        for (i, near) in neighbours.iter().enumerate() {
-            // ends and junctions stay where they are
-            if let [a, b] = near[..] {
-                nodes[i] = (
-                    (old[a].0 + 2.0 * old[i].0 + old[b].0) / 4.0,
-                    (old[a].1 + 2.0 * old[i].1 + old[b].1) / 4.0,
-                );
-            }
-        }
-    }
-}
-
-/// Joins neighbouring edges with the same routes into longer stretches.
-fn join_edges(nodes: &[Point], edges: BTreeMap<(usize, usize), BTreeSet<usize>>) -> Vec<Stretch> {
-    let mut groups: BTreeMap<Vec<usize>, Vec<(usize, usize)>> = BTreeMap::new();
-    for (edge, routes) in edges {
-        groups
-            .entry(routes.into_iter().collect())
-            .or_default()
-            .push(edge);
-    }
-
-    let mut stretches = Vec::new();
-
-    for (routes, group) in groups {
-        let mut neighbours: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &(a, b) in &group {
-            neighbours.entry(a).or_default().push(b);
-            neighbours.entry(b).or_default().push(a);
-        }
-
-        let mut used = HashSet::new();
-        // start from ends and junctions first, then whatever loops remain
-        let mut starts: Vec<usize> = neighbours.keys().copied().collect();
-        starts.sort_by_key(|n| neighbours[n].len() == 2);
-
-        for start in starts {
-            loop {
-                let mut current = start;
-                let mut path = vec![current];
-
-                while let Some(&next) = neighbours[&current]
-                    .iter()
-                    .find(|&&n| !used.contains(&(current.min(n), current.max(n))))
-                {
-                    used.insert((current.min(next), current.max(next)));
-                    current = next;
-                    path.push(current);
-
-                    if neighbours[&current].len() != 2 {
-                        break;
-                    }
-                }
-
-                if path.len() < 2 {
-                    break;
-                }
-
-                let mut points: Vec<Point> = path.iter().map(|&n| nodes[n]).collect();
-                // same direction everywhere, so stripes keep their side
-                if points.first() > points.last() {
-                    points.reverse();
-                }
-
-                let mut min = points[0];
-                let mut max = points[0];
-                for &(x, y) in &points {
-                    min = (min.0.min(x), min.1.min(y));
-                    max = (max.0.max(x), max.1.max(y));
-                }
-
-                stretches.push(Stretch {
-                    routes: routes.clone(),
-                    points,
-                    min,
-                    max,
-                });
-            }
-        }
-    }
-
-    stretches
 }
 
 const TRAM: Color32 = Color32::from_rgb(200, 60, 45);
@@ -463,10 +336,10 @@ const HIGHLIGHTS: [Color32; 6] = [
     Color32::from_rgb(0, 150, 150),
 ];
 
-fn base_color(data: &MapData, routes: &[usize]) -> Color32 {
-    if routes.iter().any(|&r| data.routes[r].kind.contains("Tram")) {
+fn base_color(route: &RouteData) -> Color32 {
+    if route.kind.contains("Tram") {
         TRAM
-    } else if routes.iter().all(|&r| data.routes[r].extraurban) {
+    } else if route.extraurban {
         EXTRAURBAN
     } else {
         BUS
@@ -502,25 +375,30 @@ fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
-/// Moves a line sideways by `offset` pixels.
+/// Moves a line sideways by `offset` pixels, to the same side whichever way
+/// the line runs.
 fn shifted(points: &[Pos2], offset: f32) -> Vec<Pos2> {
     (0..points.len())
         .map(|i| {
             let before = points[i.saturating_sub(1)];
             let after = points[(i + 1).min(points.len() - 1)];
             let direction = (after - before).normalized();
-            points[i] + vec2(-direction.y, direction.x) * offset
+            let mut side = vec2(-direction.y, direction.x);
+            if side.x + side.y * 0.2 < 0.0 {
+                side = -side;
+            }
+            points[i] + side * offset
         })
         .collect()
 }
 
-struct Network<'a> {
+struct Transit<'a> {
     loaded: &'a Loaded,
     show_extraurban: bool,
     selected: &'a [usize],
 }
 
-impl Plugin for Network<'_> {
+impl Plugin for Transit<'_> {
     fn run(
         self: Box<Self>,
         ui: &mut Ui,
@@ -531,106 +409,69 @@ impl Plugin for Network<'_> {
         let zoom = map_memory.zoom() as f32;
         let mouse = response.hover_pos();
         let data = &self.loaded.data;
-        let project = |(lon, lat): Point| projector.project(lon_lat(lon, lat)).to_pos2();
+        let network = &self.loaded.networks[self.show_extraurban as usize];
         let painter = ui.painter().clone();
+        let screen = response.rect.expand(20.0);
+
+        let project = |(lon, lat): Point| projector.project(lon_lat(lon, lat)).to_pos2();
+        let on_screen = |piece: &Piece| {
+            screen.intersects(Rect::from_two_pos(project(piece.min), project(piece.max)))
+        };
+        // skips points that would land on the same pixels
+        let path = |piece: &Piece| {
+            let mut points: Vec<Pos2> = Vec::with_capacity(piece.points.len());
+            for (i, &p) in piece.points.iter().enumerate() {
+                let p = project(p);
+                if i + 1 == piece.points.len() || points.last().is_none_or(|q| q.distance(p) > 2.0)
+                {
+                    points.push(p);
+                }
+            }
+            points
+        };
 
         // fade the background map, so the network stands out
         painter.rect_filled(response.rect, 0.0, Color32::from_white_alpha(120));
 
-        let level = if zoom >= 14.5 {
-            0
-        } else if zoom >= 12.5 {
-            1
-        } else {
-            2
-        };
-        let scale = ((zoom - 10.0) / 5.0).clamp(0.5, 1.4);
-        let screen = response.rect.expand(20.0);
+        let scale = ((zoom - 10.0) / 5.0).clamp(0.4, 1.3);
 
-        let mut visible = Vec::new();
-        let mut hovered_routes: &[usize] = &[];
-        let mut closest = 7.0;
-
-        for stretch in &self.loaded.networks[self.show_extraurban as usize][level] {
-            // skip what is off screen
-            if !screen.intersects(Rect::from_two_pos(
-                project(stretch.min),
-                project(stretch.max),
-            )) {
-                continue;
-            }
-
-            let mut points: Vec<Pos2> = Vec::with_capacity(stretch.points.len());
-            for (i, &p) in stretch.points.iter().enumerate() {
-                let p = project(p);
-                let last = i == stretch.points.len() - 1;
-                // drop points that would land on the same pixels
-                if last || points.last().is_none_or(|q| q.distance(p) > 2.0) {
-                    points.push(p);
-                }
-            }
-
-            if let Some(m) = mouse {
-                for w in points.windows(2) {
-                    let d = distance_to_segment(m, w[0], w[1]);
-                    if d < closest {
-                        closest = d;
-                        hovered_routes = &stretch.routes;
-                    }
-                }
-            }
-
-            visible.push((stretch, points));
+        // the whole network
+        for (color, piece) in network.base.iter().filter(|(_, p)| on_screen(p)) {
+            // solid colors, so overlapping lines look like one
+            let color = if self.selected.is_empty() {
+                *color
+            } else {
+                color.lerp_to_gamma(Color32::WHITE, 0.65)
+            };
+            painter.add(Shape::line(path(piece), Stroke::new(5.0 * scale, color)));
         }
 
-        // the whole network: one line per street, a bit thicker where busier
-        for (stretch, points) in &visible {
-            let busy = stretch.routes.len().min(8) as f32;
-            let mut color = base_color(data, &stretch.routes);
-            if !self.selected.is_empty() {
-                color = color.gamma_multiply(0.3);
-            }
-            painter.add(Shape::line(
-                points.clone(),
-                Stroke::new((3.5 + busy * 0.5) * scale, color),
-            ));
-        }
+        // the picked lines, each a bit to the side of the others
+        let width = 5.0 * scale;
+        for (lane, &route) in self.selected.iter().enumerate() {
+            let offset = (lane as f32 - (self.selected.len() as f32 - 1.0) / 2.0) * width;
+            let color = HIGHLIGHTS[lane % HIGHLIGHTS.len()];
 
-        // the picked lines, side by side on top
-        for (stretch, points) in &visible {
-            let picked: Vec<usize> = self
-                .selected
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| stretch.routes.contains(r))
-                .map(|(i, _)| i)
-                .collect();
-
-            let width = 6.5 * scale;
-            for (lane, &pick) in picked.iter().enumerate() {
-                let offset = (lane as f32 - (picked.len() as f32 - 1.0) / 2.0) * width;
+            for piece in self.loaded.pieces[route].iter().filter(|p| on_screen(p)) {
                 painter.add(Shape::line(
-                    shifted(points, offset),
-                    Stroke::new(width, HIGHLIGHTS[pick % HIGHLIGHTS.len()]),
+                    shifted(&path(piece), offset),
+                    Stroke::new(width, color),
                 ));
             }
         }
 
-        // line numbers, longest streets first, never on top of each other
+        // line numbers, never on top of each other
         if zoom >= 14.0 {
-            let length = |p: &[Pos2]| p.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>();
-            let mut order: Vec<_> = visible
-                .iter()
-                .map(|(stretch, points)| (length(points), stretch, points))
-                .filter(|(len, ..)| *len > 70.0)
-                .collect();
-            order.sort_by(|a, b| b.0.total_cmp(&a.0));
-
             let mut placed: Vec<(Rect, String)> = Vec::new();
 
-            for (len, stretch, points) in order {
+            for spot in &network.spots {
+                let at = project(spot.at);
+                if !response.rect.contains(at) {
+                    continue;
+                }
+
                 // with a selection, only label the picked lines
-                let routes: Vec<usize> = stretch
+                let routes: Vec<usize> = spot
                     .routes
                     .iter()
                     .copied()
@@ -640,29 +481,17 @@ impl Plugin for Network<'_> {
                     continue;
                 }
 
-                // the point halfway along the stretch
-                let mut left = len / 2.0;
-                let mut middle = points[0];
-                for w in points.windows(2) {
-                    let step = w[0].distance(w[1]);
-                    if step >= left {
-                        middle = w[0] + (w[1] - w[0]) * (left / step.max(0.001));
-                        break;
-                    }
-                    left -= step;
-                }
-
                 let text = badge_text(data, &routes);
-                let color = base_color(data, &routes);
+                let color = base_color(&data.routes[routes[0]]);
                 let galley =
                     painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), color);
-                let badge = Rect::from_center_size(middle, galley.size() + vec2(8.0, 4.0));
+                let badge = Rect::from_center_size(at, galley.size() + vec2(8.0, 4.0));
 
                 let crowded = placed.iter().any(|(other, label)| {
-                    other.expand(6.0).intersects(badge)
-                        || (*label == text && other.center().distance(middle) < 250.0)
+                    other.expand(40.0).intersects(badge)
+                        || (*label == text && other.center().distance(at) < 300.0)
                 });
-                if crowded || !response.rect.contains_rect(badge) {
+                if crowded {
                     continue;
                 }
 
@@ -692,14 +521,35 @@ impl Plugin for Network<'_> {
                     continue;
                 }
 
-                ui.painter()
-                    .circle(p, 3.0, Color32::WHITE, Stroke::new(1.0, Color32::DARK_GRAY));
+                painter.circle(p, 3.0, Color32::WHITE, Stroke::new(1.0, Color32::DARK_GRAY));
 
                 if mouse.is_some_and(|m| m.distance(p) < 7.0) {
                     hovered_stop = Some(stop);
                 }
             }
         }
+
+        // every route passing under the mouse
+        let hovered_routes: Vec<usize> = match mouse {
+            Some(m) => (0..data.routes.len())
+                .filter(|&r| self.show_extraurban || !data.routes[r].extraurban)
+                .filter(|&r| {
+                    self.loaded.pieces[r]
+                        .iter()
+                        .filter(|p| {
+                            Rect::from_two_pos(project(p.min), project(p.max))
+                                .expand(8.0)
+                                .contains(m)
+                        })
+                        .any(|p| {
+                            path(p)
+                                .windows(2)
+                                .any(|w| distance_to_segment(m, w[0], w[1]) < 7.0)
+                        })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
 
         if hovered_stop.is_none() && hovered_routes.is_empty() {
             return;
@@ -711,7 +561,7 @@ impl Plugin for Network<'_> {
                 ui.label(format!("ID: {}", stop.id));
                 ui.label(format!("Routes: {}", stop.routes.join(", ")));
             } else {
-                for &index in hovered_routes {
+                for &index in &hovered_routes {
                     let route = &data.routes[index];
                     ui.label(format!("{} {} {}", route.kind, route.name, route.long_name));
                 }
@@ -770,7 +620,7 @@ impl App for Fermata {
         );
 
         if let Some(loaded) = &self.loaded {
-            map = map.with_plugin(Network {
+            map = map.with_plugin(Transit {
                 loaded,
                 show_extraurban: self.show_extraurban,
                 selected: &self.selected,
@@ -842,7 +692,7 @@ impl App for Fermata {
             .anchor(Align2::RIGHT_BOTTOM, [-10.0, -10.0])
             .show(ui.ctx(), |ui| {
                 Panel::popup(ui.style()).show(ui, |ui| {
-                    ui.label("Transit data: GTT (CC BY 4.0) · Map © OpenStreetMap contributors");
+                    ui.label("Transit data: GTT (CC BY 4.0) · Map and streets © OpenStreetMap contributors");
                 });
             });
     }
