@@ -4,5 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+dirs = "7.0.0"
 eframe = "0.38.1"
+gtfs-realtime = "0.2.0"
+gtfs-structures = "0.52.1"
+prost = "0.14.6"
+ureq = "3.6.1"
 walkers = "0.68.0"
