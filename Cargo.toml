@@ -8,6 +8,8 @@ dirs = "7.0.0"
 eframe = "0.38.1"
 gtfs-realtime = "0.2.0"
 gtfs-structures = "0.52.1"
+postcard = { version = "1.2.0", features = ["use-std"] }
 prost = "0.14.6"
+serde = { version = "1.0.230", features = ["derive"] }
 ureq = "3.6.1"
 walkers = "0.68.0"
