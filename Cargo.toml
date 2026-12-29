@@ -8,6 +8,7 @@ dirs = "7.0.0"
 eframe = "0.38.1"
 gtfs-realtime = "0.2.0"
 gtfs-structures = "0.52.1"
+jiff = { version = "1.1.1", features = ["serde"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 prost = "0.14.6"
 rayon = "1.12.0"
